@@ -8,6 +8,20 @@ export function emptyCompanyState(): CompanyState {
   return { consecutiveFailures: 0, stale: false, jobs: {} };
 }
 
+// Workday only gives relative ages capped at "30+ Days Ago", so a date estimated
+// on a later run can only be too recent. Keep the earliest estimate.
+function publishedAt(existing: NormalizedJob | undefined, job: NormalizedJob): string | undefined {
+  if (job.provider !== 'workday' || !existing?.sourcePublishedAt) return job.sourcePublishedAt;
+  return job.sourcePublishedAt && job.sourcePublishedAt < existing.sourcePublishedAt ? job.sourcePublishedAt : existing.sourcePublishedAt;
+}
+
+// Earlier runs moved stored Workday dates forward daily; a role cannot be
+// published after the day it was first seen.
+export function repairWorkdayDate(job: NormalizedJob): string | undefined {
+  const drifted = job.provider === 'workday' && job.sourcePublishedAt && job.sourcePublishedAt.slice(0, 10) > job.firstSeen;
+  return drifted ? `${job.firstSeen}T00:00:00.000Z` : job.sourcePublishedAt;
+}
+
 export function mergeSuccessfulSnapshot(
   prior: CompanyState | undefined,
   incoming: NormalizedJob[],
@@ -23,6 +37,7 @@ export function mergeSuccessfulSnapshot(
     nextJobs[job.id] = {
       ...existing,
       ...job,
+      sourcePublishedAt: publishedAt(existing, job),
       firstSeen: existing?.firstSeen ?? day,
       lastSeen: day,
       current: true,
@@ -65,6 +80,15 @@ export function mergeFailedSnapshot(prior: CompanyState | undefined, timestamp: 
     stale: consecutiveFailures >= 2,
     error: error instanceof Error ? error.message : String(error)
   };
+}
+
+// A provider-wide outage must fail the run: publishing it would put today's
+// timestamp on yesterday's data.
+export function assertMostSourcesReported(results: PromiseSettledResult<unknown>[]): void {
+  const failures = results.filter((result) => result.status === 'rejected');
+  if (failures.length > results.length / 2) {
+    throw new Error(`${failures.length} of ${results.length} sources failed (first: ${failures[0].reason}); keeping the previous snapshot.`);
+  }
 }
 
 export function updateHistory(history: HistoryFile, company: CompanyConfig, state: CompanyState, day: string): void {
