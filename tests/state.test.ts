@@ -3,7 +3,7 @@ import test from 'node:test';
 import { companies } from '../src/data/companies';
 import type { CollectorState, HistoryFile } from '../src/lib/types';
 import { normalizeGreenhouse } from '../scripts/lib/normalize';
-import { mergeFailedSnapshot, mergeSuccessfulSnapshot, pruneExpiredJobs, updateHistory } from '../scripts/lib/state';
+import { assertMostSourcesReported, mergeFailedSnapshot, mergeSuccessfulSnapshot, pruneExpiredJobs, repairWorkdayDate, updateHistory } from '../scripts/lib/state';
 
 const company = { ...companies[0], boardToken: companies[0].boardToken as string };
 const job = normalizeGreenhouse({ id: 1, title: 'Software Engineer', absolute_url: 'https://example.test/1', location: { name: 'Toronto, ON' } }, company, '2026-08-01');
@@ -71,4 +71,26 @@ test('prunes only removed job records older than five years', () => {
   assert.equal(Boolean(state.companies[company.id].jobs[expired.id]), false);
   assert.equal(Boolean(state.companies[company.id].jobs[current.id]), true);
   assert.equal(Boolean(state.companies[company.id].jobs[recent.id]), true);
+});
+
+test('a relative Workday age never moves a publication date forward', () => {
+  const workday = { ...job, provider: 'workday' as const };
+  const opened = mergeSuccessfulSnapshot(undefined, [{ ...workday, sourcePublishedAt: '2026-07-02T00:00:00.000Z' }], '2026-08-01T12:00:00Z', '2026-08-01');
+  const later = mergeSuccessfulSnapshot(opened, [{ ...workday, sourcePublishedAt: '2026-08-21T00:00:00.000Z' }], '2026-09-20T12:00:00Z', '2026-09-20');
+  assert.equal(later.jobs[job.id].sourcePublishedAt, '2026-07-02T00:00:00.000Z');
+});
+
+test('repairs stored Workday dates that drifted past the first sighting', () => {
+  const drifted = { ...job, provider: 'workday' as const, firstSeen: '2026-08-01', sourcePublishedAt: '2026-08-21T00:00:00.000Z' };
+  assert.equal(repairWorkdayDate(drifted), '2026-08-01T00:00:00.000Z');
+  assert.equal(repairWorkdayDate({ ...drifted, sourcePublishedAt: '2026-07-02T00:00:00.000Z' }), '2026-07-02T00:00:00.000Z');
+  assert.equal(repairWorkdayDate({ ...drifted, provider: 'greenhouse' }), '2026-08-21T00:00:00.000Z');
+});
+
+test('refuses to publish a snapshot when most sources failed', () => {
+  const failed = { status: 'rejected', reason: new Error('HTTP 429') } as const;
+  const reported = { status: 'fulfilled', value: null } as const;
+  assert.throws(() => assertMostSourcesReported([failed, failed, reported]), /2 of 3 sources failed/);
+  assert.doesNotThrow(() => assertMostSourcesReported([failed, reported]));
+  assert.doesNotThrow(() => assertMostSourcesReported([]));
 });

@@ -7,7 +7,8 @@ import { profileFor } from './lib/metrics';
 import { buildMarketFile } from './lib/market';
 import { classifyJobCategory, classifyLevel, inferCountry } from './lib/classification';
 import { deduplicateJobs, normalizeAshby, normalizeGreenhouse, normalizeLever, normalizeRecruitee, normalizeSmartRecruiters, normalizeWorkable, normalizeWorkday, normalizeSourceUrl, parseWorkdayToken, type AshbyJob, type GreenhouseJob, type LeverJob, type RecruiteeJob, type SmartRecruitersJob, type WorkableJob, type WorkdayJob } from './lib/normalize';
-import { emptyCompanyState, emptyState, mergeFailedSnapshot, mergeSuccessfulSnapshot, pruneExpiredJobs, updateHistory } from './lib/state';
+import { assertMostSourcesReported, emptyCompanyState, emptyState, mergeFailedSnapshot, mergeSuccessfulSnapshot, pruneExpiredJobs, repairWorkdayDate, updateHistory } from './lib/state';
+import { fetchWorkdayBoard } from './lib/workday';
 
 const root = process.cwd();
 const statePath = path.join(root, 'data', 'state.json');
@@ -92,27 +93,6 @@ async function fetchJson(url: string, init?: RequestInit, attempt = 1): Promise<
   return response.json();
 }
 
-const WORKDAY_PAGE_SIZE = 20;
-const WORKDAY_PAGE_LIMIT = 500;
-
-// NOTE: each Workday page goes through fetchJson with its own retry budget
-// and pages are fetched sequentially, so worst-case per-company cost scales
-// with page count. With a single Workday company this is tolerable and the
-// workflow's 30-minute job timeout is the backstop; do not add per-page
-// parallelism without revisiting the budget documented on fetchJson.
-async function fetchWorkdayBoard(host: string, tenant: string, site: string): Promise<WorkdayJob[]> {
-  const url = `https://${tenant}.${host}.myworkdayjobs.com/wday/cxs/${tenant}/${site}/jobs`;
-  const postings: WorkdayJob[] = [];
-  for (let offset = 0; offset < WORKDAY_PAGE_LIMIT * WORKDAY_PAGE_SIZE; offset += WORKDAY_PAGE_SIZE) {
-    const payload = await fetchJson(url, { method: 'POST', body: JSON.stringify({ appliedFacets: {}, limit: WORKDAY_PAGE_SIZE, offset }) }) as { total?: number; jobPostings?: WorkdayJob[] };
-    const page = payload.jobPostings;
-    if (!Array.isArray(page)) throw new Error('Invalid Workday response');
-    postings.push(...page);
-    if (page.length === 0 || (typeof payload.total === 'number' && postings.length >= payload.total)) break;
-  }
-  return postings;
-}
-
 function boardTokensFor(company: CompanyConfig): string[] {
   return Array.isArray(company.boardToken) ? company.boardToken : [company.boardToken];
 }
@@ -143,7 +123,7 @@ async function collectBoard(company: CompanyConfig, token: string): Promise<Norm
     return normalizePayload(board, await fetchJson(`https://${token}.recruitee.com/api/offers/`));
   }
   const { host, tenant, site } = parseWorkdayToken(token);
-  return normalizePayload(board, await fetchWorkdayBoard(host, tenant, site));
+  return normalizePayload(board, await fetchWorkdayBoard(host, tenant, site, fetchJson));
 }
 
 function emptyPayloadFor(provider: CompanyConfig['provider']): unknown {
@@ -240,6 +220,7 @@ async function main(): Promise<void> {
       job.category ??= classifyJobCategory(job.title);
       job.country ??= inferCountry(job.location);
       job.sourceUrl = normalizeSourceUrl(job.sourceUrl);
+      job.sourcePublishedAt = repairWorkdayDate(job);
     }
   }
   const history = await readJson<HistoryFile>(historyPath, { trackingSince: state.trackingSince, companies: {} });
@@ -251,6 +232,7 @@ async function main(): Promise<void> {
       const batch = companies.slice(index, index + batchSize);
       results.push(...await Promise.allSettled(batch.map(async (company) => ({ company, jobs: await collectCompany(company) }))));
     }
+    assertMostSourcesReported(results);
     results.forEach((result, index) => {
       const company = companies[index];
       if (result.status === 'fulfilled') {
